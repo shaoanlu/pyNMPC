@@ -98,4 +98,7 @@ mpc_result.x_traj
 - `jax`
 
 ## Troubleshooting
-- QP failed: Try different QP solvers in `solver_opts`. `PROXQP`, `PIQP`, and the new `QOCO` are usually more stable choices.
+- QP failed
+  - Try different QP solvers in `solver_opts`. `PROXQP`, `PIQP`, and the new `QOCO` are usually more stable choices.
+  - Reduce timestep param `dt` if the dynamics is highly nonlinear
+  - Use more numerically stable method for calculating next state in `dynamics_fn`. e.g. RK45 instead of simple euler method.
