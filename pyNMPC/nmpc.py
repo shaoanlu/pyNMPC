@@ -175,8 +175,7 @@ class NMPC:
         """
         dyn_fixed_dt = lambda x, u: self.dynamics(x, u, dt)  # noqa: E731
 
-        A = jax.jacfwd(lambda x: dyn_fixed_dt(x, u_nom))(x_nom)
-        B = jax.jacfwd(lambda u: dyn_fixed_dt(x_nom, u))(u_nom)
+        A, B = jax.jacfwd(dyn_fixed_dt, argnums=(0, 1))(x_nom, u_nom)
         c = dyn_fixed_dt(x_nom, u_nom) - A @ x_nom - B @ u_nom  # residual
 
         return A, B, c
@@ -184,7 +183,7 @@ class NMPC:
     @partial(jax.jit, static_argnums=(0, 3))
     def _linearize_trajectory(
         self, x_traj: jnp.ndarray, u_traj: jnp.ndarray, dt: float
-    ) -> Tuple[List[jnp.ndarray], List[jnp.ndarray], List[jnp.ndarray]]:
+    ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
         """Linearize system dynamics at all points along a trajectory in parallel.
 
         Uses JAX's vectorized mapping (vmap) to efficiently compute linearizations
@@ -195,10 +194,10 @@ class NMPC:
             u_traj (jnp.ndarray): Control input trajectory of shape (N, n_controls).
 
         Returns:
-            Tuple[List[jnp.ndarray], List[jnp.ndarray], List[jnp.ndarray]]:
-                - A_list: List of state Jacobian matrices.
-                - B_list: List of control Jacobian matrices.
-                - c_list: List of affine terms.
+            Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+                - A_list: State Jacobians of shape (N, n_states, n_states).
+                - B_list: Control Jacobians of shape (N, n_states, n_controls).
+                - c_list: Affine terms of shape (N, n_states).
         """
         return jax.vmap(lambda x, u: self._linearize_dynamics(x, u, dt))(x_traj[:-1], u_traj)
 
@@ -295,9 +294,9 @@ class NMPC:
         x0: jnp.ndarray,
         x_traj: jnp.ndarray,
         u_traj: jnp.ndarray,
-        A_list: List[jnp.ndarray],
-        B_list: List[jnp.ndarray],
-        c_list: List[jnp.ndarray],
+        A_list: jnp.ndarray,
+        B_list: jnp.ndarray,
+        c_list: jnp.ndarray,
     ) -> Tuple[jnp.ndarray, jnp.ndarray, float]:
         """Solve a single QP subproblem within the SQP algorithm.
 
@@ -308,9 +307,9 @@ class NMPC:
             x0 (jnp.ndarray): Initial state of shape (n_states,).
             x_traj (jnp.ndarray): Current state trajectory of shape (N+1, n_states).
             u_traj (jnp.ndarray): Current control trajectory of shape (N, n_controls).
-            A_list (List[jnp.ndarray]): List of state Jacobian matrices.
-            B_list (List[jnp.ndarray]): List of control Jacobian matrices.
-            c_list (List[jnp.ndarray]): List of affine terms.
+            A_list (jnp.ndarray): State Jacobians of shape (N, n_states, n_states).
+            B_list (jnp.ndarray): Control Jacobians of shape (N, n_states, n_controls).
+            c_list (jnp.ndarray): Affine terms of shape (N, n_states).
 
         Returns:
             Tuple[jnp.ndarray, jnp.ndarray, float]:
@@ -319,16 +318,16 @@ class NMPC:
                 - Final cost value.
         """
         # Convert to numpy
-        x0_np = np.array(x0)
-        A_list_np = [np.array(A) for A in A_list]
-        B_list_np = [np.array(B) for B in B_list]
-        c_list_np = [np.array(c) for c in c_list]
+        x0_np = np.asarray(jax.device_get(x0))
+        A_list_np = np.asarray(jax.device_get(A_list))
+        B_list_np = np.asarray(jax.device_get(B_list))
+        c_list_np = np.asarray(jax.device_get(c_list))
 
         # Update parameters
         self.parameter_dict["x0"].value = x0_np
-        self.parameter_dict["x_ref"].value = np.array(self.params.x_ref)
+        self.parameter_dict["x_ref"].value = np.asarray(jax.device_get(self.params.x_ref))
         if self.params.u_prev is not None:
-            self.parameter_dict["u_prev"].value = np.array(self.params.u_prev)
+            self.parameter_dict["u_prev"].value = np.asarray(jax.device_get(self.params.u_prev))
         else:
             self.parameter_dict["u_prev"].value = np.zeros(self.n_controls)
         for k in range(self.params.N):
@@ -390,10 +389,8 @@ class NMPC:
 
         # Initialize trajectories
         if mpc_result is None:
-            x_traj = jnp.zeros((N + 1, self.n_states))
-            for i in range(N + 1):
-                alpha = min(i / N, 1.0)
-                x_traj = x_traj.at[i].set((1 - alpha) * x0 + alpha * self.params.x_ref)
+            alpha = jnp.linspace(0.0, 1.0, N + 1)[:, None]
+            x_traj = x0 + alpha * (self.params.x_ref - x0)
             u_traj = jnp.zeros((N, self.n_controls))
         else:
             x_traj, u_traj = mpc_result.x_traj, mpc_result.u_traj
